@@ -15,6 +15,7 @@ import {
   MemoryRevocationStore,
   importSignKey,
   signData,
+  encryptClaims,
   decryptClaims,
   getWebCrypto,
   verifyData,
@@ -478,4 +479,23 @@ test('decryptClaims bypasses unencrypted payloads and verifyData returns false o
       Object.defineProperty(globalThis, 'crypto', originalCrypto);
     }
   }
+});
+
+test('additional validation branches for claims, timestamps, rotation, and revocation', async () => {
+  await assert.rejects(() => encryptClaims({ a: 1 }, ['_enc'], TEST_SECRET), /non-empty, non-reserved/);
+  await assert.rejects(() => decryptClaims({ _enc: ['missing'] }, TEST_SECRET), /Malformed encrypted-claims list/);
+  await assert.rejects(() => signToken({ sub: 'u' }, TEST_SECRET, { expiresIn: 0 }), /expiresIn must be a positive finite number/);
+
+  const badNbfToken = await signToken({ sub: 'u', nbf: 'invalid' }, TEST_SECRET);
+  await assert.rejects(() => verifyToken(badNbfToken, TEST_SECRET), /Invalid nbf claim/);
+
+  const arrayAudToken = await signToken({ sub: 'u', aud: ['aud1', 'aud2'] }, TEST_SECRET);
+  const verifiedAud = await verifyToken(arrayAudToken, TEST_SECRET, { audience: 'aud2' });
+  assert.deepEqual(verifiedAud.aud, ['aud1', 'aud2']);
+
+  const store = new MemoryRevocationStore();
+  const noExpRefresh = await signToken({ token_type: 'refresh' }, TEST_SECRET);
+  await assert.rejects(() => rotateTokenPair(noExpRefresh, TEST_SECRET, store), /missing valid exp or jti claims/);
+
+  assert.throws(() => store.revoke('', 1000), /non-empty token ID/);
 });
