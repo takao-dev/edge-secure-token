@@ -86,7 +86,7 @@ test('verifyToken strictly rejects "alg": "none" and all case variations', async
 
     await assert.rejects(
       () => verifyToken(noneToken, TEST_SECRET),
-      /prohibited signature algorithm/i
+      /unsupported or malformed token header/i
     );
   }
 });
@@ -161,10 +161,8 @@ test('verifyToken fails closed on tampered payload or signature', async () => {
   );
 });
 
-test('verifyToken enforces token expiration (exp)', async () => {
-  const expiredToken = await signToken({ user: 'bob' }, TEST_SECRET, {
-    expiresIn: -10,
-  });
+test('verifyToken enforces token expiration (exp) without an implicit grace window', async () => {
+  const expiredToken = await signToken({ user: 'bob', exp: Math.floor(Date.now() / 1000) - 10 }, TEST_SECRET);
 
   await assert.rejects(
     () => verifyToken(expiredToken, TEST_SECRET, { clockTolerance: 0 }),
@@ -174,7 +172,7 @@ test('verifyToken enforces token expiration (exp)', async () => {
 
 test('field-level claims encryption hides sensitive fields and decrypts seamlessly', async () => {
   const jwtSecret = 'jwt-signing-secret-32-chars-key!!';
-  const claimEncryptionKey = 'aes-gcm-claim-secret-32-chars!!';
+  const claimEncryptionKey = 'aes-gcm-claim-secret-32-chars!!!';
 
   const token = await signToken(
     {
@@ -191,6 +189,7 @@ test('field-level claims encryption hides sensitive fields and decrypts seamless
 
   assert.ok(!token.includes('987-65-4321'));
   assert.ok(!token.includes('alice.private@vault.net'));
+  await assert.rejects(() => verifyToken(token, jwtSecret), /claimEncryptionSecret is required/i);
 
   const verified = await verifyToken(token, jwtSecret, {
     claimEncryptionSecret: claimEncryptionKey,
@@ -199,6 +198,22 @@ test('field-level claims encryption hides sensitive fields and decrypts seamless
   assert.equal(verified.publicInfo, 'visible_to_anyone');
   assert.equal(verified.secretSSN, '987-65-4321');
   assert.equal(verified.billingEmail, 'alice.private@vault.net');
+});
+
+test('claim encryption uses the complete secret and signing options override reserved payload claims', async () => {
+  const prefix = 'q'.repeat(32);
+  const secretA = `${prefix}-key-a`;
+  const secretB = `${prefix}-key-b`;
+  const token = await signToken({ iat: 1, jti: 'payload-controlled', privateValue: 'sensitive' }, TEST_SECRET, {
+    jti: 'server-controlled',
+    encryptClaims: ['privateValue'],
+    claimEncryptionSecret: secretA,
+  });
+  await assert.rejects(() => verifyToken(token, TEST_SECRET, { claimEncryptionSecret: secretB }), /operation|decrypt|authentication/i);
+  const verified = await verifyToken(token, TEST_SECRET, { claimEncryptionSecret: secretA });
+  assert.equal(verified.jti, 'server-controlled');
+  assert.ok(verified.iat > 1);
+  assert.equal(verified.privateValue, 'sensitive');
 });
 
 test('MemoryRevocationStore lifecycle and expiration cleanExpired', async () => {
@@ -220,6 +235,47 @@ test('MemoryRevocationStore lifecycle and expiration cleanExpired', async () => 
 
   store.clear();
   assert.equal(store.isRevoked('jti_new'), false);
+});
+
+test('reserved encrypted claims cannot bypass authorization claim checks', async () => {
+  const signingKey = 'reserved-claims-signing-key-at-least-32-bytes';
+  const claimSecret = 'reserved-claims-encryption-key-at-least-32-bytes';
+  await assert.rejects(
+    () => signToken({ exp: 1 }, signingKey, { encryptClaims: ['exp'], claimEncryptionSecret: claimSecret }),
+    /registered and reserved claims cannot be encrypted/i,
+  );
+  await assert.rejects(() => signToken({ _enc: ['secret'], secret: 'plain' }, signingKey), /_enc claim is reserved/i);
+
+  const encrypted = await signToken({ secret: 'hidden' }, signingKey, { encryptClaims: ['secret'], claimEncryptionSecret: claimSecret });
+  const [header, payload] = encrypted.split('.');
+  const body = JSON.parse(Buffer.from(payload, 'base64url').toString());
+  body._enc = ['exp'];
+  body.exp = 'enc_gcm_v2.invalid.invalid';
+  const encoded = Buffer.from(JSON.stringify(body)).toString('base64url');
+  const key = await importSignKey('HS256', signingKey);
+  const signature = await globalThis.crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${header}.${encoded}`));
+  const forged = `${header}.${encoded}.${Buffer.from(signature).toString('base64url')}`;
+  await assert.rejects(
+    () => verifyToken(forged, signingKey, { claimEncryptionSecret: claimSecret }),
+    /malformed or unsafe encrypted-claims list/i,
+  );
+});
+
+test('refresh rotation consumes a token atomically under concurrent requests', async () => {
+  const store = new MemoryRevocationStore();
+  const pair = await issueTokenPair({ sub: 'concurrent-user' }, TEST_SECRET);
+  const results = await Promise.allSettled([
+    rotateTokenPair(pair.refreshToken, TEST_SECRET, store),
+    rotateTokenPair(pair.refreshToken, TEST_SECRET, store),
+  ]);
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(results.filter((result) => result.status === 'rejected').length, 1);
+});
+
+test('refresh rotation fails closed for stores without atomic consume', async () => {
+  const pair = await issueTokenPair({ sub: 'user' }, TEST_SECRET);
+  const store = { revoked: new Set(), revoke(id) { this.revoked.add(id); }, isRevoked(id) { return this.revoked.has(id); } };
+  await assert.rejects(() => rotateTokenPair(pair.refreshToken, TEST_SECRET, store), /atomic token consumption is required/i);
 });
 
 test('signToken claims options: iss, aud, sub, jti', async () => {
@@ -283,7 +339,7 @@ test('rotateTokenPair error scenarios', async () => {
   );
 
   // Revoked refresh token
-  const pair = await issueTokenPair('usr_1', TEST_SECRET, { revocationStore: store });
+  const pair = await issueTokenPair({ sub: 'usr_1' }, TEST_SECRET);
   store.revoke(`rf_${pair.jti}`, Math.floor(Date.now() / 1000) + 3600);
 
   await assert.rejects(
@@ -315,7 +371,7 @@ test('crypto helpers, nbf, and validation edge cases', async () => {
   // Missing alg in header
   const b64 = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
   const noAlgToken = `${b64({ typ: 'JWT' })}.${b64({ user: 'dave' })}.sig`;
-  await assert.rejects(() => verifyToken(noAlgToken, TEST_SECRET), /Missing signature algorithm/i);
+  await assert.rejects(() => verifyToken(noAlgToken, TEST_SECRET), /unsupported or malformed token header/i);
 
   // nbf in the future
   const futureNbfToken = await signToken({ user: 'future', nbf: Math.floor(Date.now() / 1000) + 3600 }, TEST_SECRET);
@@ -330,13 +386,12 @@ test('crypto helpers, nbf, and validation edge cases', async () => {
     /claimEncryptionSecret is required/i
   );
 
-  // decryptClaims when claim is not in enc_gcm format
+  // Never treat a field marked as encrypted as plaintext.
   const claimsWithNonEnc = {
     _enc: ['plainClaim'],
     plainClaim: 'not-an-encrypted-string',
   };
-  const decrypted = await decryptClaims(claimsWithNonEnc, TEST_SECRET);
-  assert.equal(decrypted.plainClaim, 'not-an-encrypted-string');
+  await assert.rejects(() => decryptClaims(claimsWithNonEnc, TEST_SECRET), /unsupported encrypted claim format/i);
 });
 
 test('multi-algorithm support: ES384, ES512, and Ed25519', async () => {
@@ -389,7 +444,7 @@ test('signToken prohibits alg none and verifyToken rejects malicious kid', async
   // signToken alg none
   await assert.rejects(
     () => signToken({ user: 'none' }, TEST_SECRET, { alg: 'none' }),
-    /Algorithm "none" is strictly prohibited/i
+    /Unsupported signature algorithm/i
   );
 
   // verifyToken header with path traversal kid

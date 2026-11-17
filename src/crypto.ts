@@ -20,7 +20,16 @@ export async function importSignKey(
   alg: SupportedAlgorithm,
   key: string | CryptoKey
 ): Promise<CryptoKey> {
-  if (typeof key !== 'string') return key;
+  if (typeof key !== 'string') {
+    const expectedCurve: Record<string, string> = { ES256: 'P-256', ES384: 'P-384', ES512: 'P-521' };
+    const compatible = alg.startsWith('HS')
+      ? key.algorithm.name === 'HMAC' && (key.algorithm as HmacKeyAlgorithm).hash.name === `SHA-${alg.slice(2)}`
+      : alg.startsWith('ES')
+        ? key.algorithm.name === 'ECDSA' && (key.algorithm as EcKeyAlgorithm).namedCurve === expectedCurve[alg]
+        : alg === 'Ed25519' && key.algorithm.name === 'Ed25519';
+    if (!compatible) throw new Error(`CryptoKey algorithm does not match ${alg}`);
+    return key;
+  }
 
   const crypto = getWebCrypto();
   if (alg.startsWith('HS')) {
@@ -107,21 +116,18 @@ export async function encryptClaims(
   claimsToEncrypt: string[],
   secret: string
 ): Promise<Record<string, any>> {
+  if (!Array.isArray(claimsToEncrypt) || claimsToEncrypt.some((claim) => typeof claim !== 'string' || !claim || claim === '_enc' || ['iss', 'sub', 'aud', 'exp', 'nbf', 'iat', 'jti'].includes(claim))) {
+    throw new Error('Encrypted claims must be non-empty, non-reserved claim names');
+  }
+  if (Object.hasOwn(payload, '_enc')) throw new Error('The _enc claim is reserved');
   const crypto = getWebCrypto();
-  const rawKey = utf8Encode(secret.padEnd(32, '0').slice(0, 32));
-  const key = await crypto.subtle.importKey(
-    'raw',
-    rawKey as unknown as BufferSource,
-    { name: 'AES-GCM' },
-    false,
-    ['encrypt']
-  );
+  const key = await deriveClaimKey(secret, ['encrypt']);
 
   const result = { ...payload };
-  const encryptedSet = new Set(claimsToEncrypt);
+  const encryptedSet = new Set(claimsToEncrypt.filter((claim) => Object.hasOwn(payload, claim)));
 
-  for (const claim of claimsToEncrypt) {
-    if (claim in payload) {
+  for (const claim of encryptedSet) {
+    {
       const iv = crypto.getRandomValues(new Uint8Array(12));
       const plaintext = utf8Encode(JSON.stringify(payload[claim]));
       const ciphertext = await crypto.subtle.encrypt(
@@ -130,7 +136,7 @@ export async function encryptClaims(
         plaintext as unknown as BufferSource
       );
 
-      result[claim] = `enc_gcm.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+      result[claim] = `enc_gcm_v2.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
     }
   }
 
@@ -150,23 +156,22 @@ export async function decryptClaims(
   }
 
   const crypto = getWebCrypto();
-  const rawKey = utf8Encode(secret.padEnd(32, '0').slice(0, 32));
-  const key = await crypto.subtle.importKey(
-    'raw',
-    rawKey as unknown as BufferSource,
-    { name: 'AES-GCM' },
-    false,
-    ['decrypt']
-  );
+  const key = await deriveClaimKey(secret, ['decrypt']);
 
   const result = { ...payload };
 
   for (const claim of payload._enc) {
+    if (typeof claim !== 'string' || claim === '_enc' || !Object.hasOwn(result, claim)) {
+      throw new Error('Malformed encrypted-claims list');
+    }
     const val = result[claim];
-    if (typeof val === 'string' && val.startsWith('enc_gcm.')) {
-      const [, ivB64, cipherB64] = val.split('.');
+    if (typeof val === 'string' && val.startsWith('enc_gcm_v2.')) {
+      const parts = val.split('.');
+      if (parts.length !== 3) throw new Error('Malformed encrypted claim');
+      const [, ivB64, cipherB64] = parts;
       const iv = fromBase64Url(ivB64);
       const ciphertext = fromBase64Url(cipherB64);
+      if (iv.length !== 12 || ciphertext.length < 16) throw new Error('Invalid encrypted claim lengths');
 
       const decrypted = await crypto.subtle.decrypt(
         { name: 'AES-GCM', iv: iv as unknown as BufferSource },
@@ -175,9 +180,23 @@ export async function decryptClaims(
       );
 
       result[claim] = JSON.parse(utf8Decode(new Uint8Array(decrypted)));
+    } else {
+      throw new Error('Unsupported encrypted claim format; reissue tokens using enc_gcm_v2');
     }
   }
 
   delete result._enc;
   return result;
+}
+
+async function deriveClaimKey(secret: string, usages: KeyUsage[]): Promise<CryptoKey> {
+  const crypto = getWebCrypto();
+  const secretBytes = utf8Encode(secret);
+  if (secretBytes.length < 32) throw new Error('Claim-encryption secret must contain at least 32 UTF-8 bytes');
+  const baseKey = await crypto.subtle.importKey('raw', secretBytes as unknown as BufferSource, 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({
+    name: 'HKDF', hash: 'SHA-256',
+    salt: utf8Encode('edge-secure-token:claims:v2') as unknown as BufferSource,
+    info: utf8Encode('AES-256-GCM') as unknown as BufferSource,
+  }, baseKey, { name: 'AES-GCM', length: 256 }, false, usages);
 }

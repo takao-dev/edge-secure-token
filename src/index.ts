@@ -52,7 +52,7 @@ export interface TokenVerifyOptions {
   issuer?: string;
   /** Expected audience (aud). */
   audience?: string;
-  /** Allowed clock drift in seconds. Defaults to 60s. */
+  /** Allowed clock drift in seconds. Defaults to 0s. */
   clockTolerance?: number;
   /** Optional revocation store to check for blacklisted jti tokens. */
   revocationStore?: RevocationStore;
@@ -68,6 +68,8 @@ export interface TokenPair {
 }
 
 const KID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const ALLOWED_ALGORITHMS = new Set<SupportedAlgorithm>(['HS256', 'HS384', 'HS512', 'ES256', 'ES384', 'ES512', 'Ed25519']);
+const REGISTERED_CLAIMS = new Set(['iss', 'sub', 'aud', 'exp', 'nbf', 'iat', 'jti']);
 
 function generateSecureId(): string {
   const bytes = getWebCrypto().getRandomValues(new Uint8Array(16));
@@ -83,10 +85,9 @@ export async function signToken(
   options: TokenSignOptions = {}
 ): Promise<string> {
   const alg = options.alg ?? 'HS256';
-  const normalizedAlg = String(alg).trim().toLowerCase();
-  if (normalizedAlg === 'none') {
-    throw new Error('Algorithm "none" is strictly prohibited');
-  }
+  if (!ALLOWED_ALGORITHMS.has(alg)) throw new Error('Unsupported signature algorithm');
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Token payload must be an object');
+  if (Object.hasOwn(payload, '_enc')) throw new Error('The _enc claim is reserved');
 
   if (options.kid) {
     if (!KID_REGEX.test(options.kid)) {
@@ -104,12 +105,16 @@ export async function signToken(
 
   const nowSec = Math.floor(Date.now() / 1000);
   const jti = options.jti ?? generateSecureId();
+  if (typeof jti !== 'string' || jti.length === 0 || jti.length > 256) throw new Error('jti must be a non-empty string of at most 256 characters');
 
-  let finalPayload: Record<string, any> = {
-    iat: nowSec,
-    jti,
-    ...payload,
-  };
+  if (options.expiresIn !== undefined && (!Number.isFinite(options.expiresIn) || options.expiresIn <= 0)) {
+    throw new Error('expiresIn must be a positive finite number');
+  }
+  if (options.encryptClaims?.some((claim) => REGISTERED_CLAIMS.has(claim) || claim === '_enc')) {
+    throw new Error('Registered and reserved claims cannot be encrypted');
+  }
+
+  let finalPayload: Record<string, any> = { ...payload };
 
   if (typeof options.expiresIn === 'number') {
     finalPayload.exp = nowSec + options.expiresIn;
@@ -123,6 +128,8 @@ export async function signToken(
   if (options.subject) {
     finalPayload.sub = options.subject;
   }
+  finalPayload.iat = nowSec;
+  finalPayload.jti = jti;
 
   // Field-level claims encryption
   if (options.encryptClaims && options.encryptClaims.length > 0) {
@@ -154,6 +161,7 @@ export async function verifyToken<T = Record<string, any>>(
   if (typeof token !== 'string' || !token) {
     throw new Error('Token must be a non-empty string');
   }
+  if (token.length > 1_048_576) throw new Error('Token exceeds the maximum supported size');
 
   const parts = token.split('.');
   if (parts.length !== 3) {
@@ -173,17 +181,14 @@ export async function verifyToken<T = Record<string, any>>(
     throw new Error('Malformed base64url or JSON in token');
   }
 
+  if (!header || typeof header !== 'object' || Array.isArray(header)) throw new Error('Malformed token header');
   const alg = header.alg as SupportedAlgorithm;
-  if (!alg) {
-    throw new Error('Missing signature algorithm in token header');
+  if (typeof alg !== 'string' || !ALLOWED_ALGORITHMS.has(alg)) {
+    throw new Error('Unsupported or malformed token header');
   }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Token payload must be an object');
 
-  const normalizedAlg = String(alg).trim().toLowerCase();
-  if (normalizedAlg === 'none') {
-    throw new Error('Prohibited signature algorithm: "none"');
-  }
-
-  if (header.kid && !KID_REGEX.test(header.kid)) {
+  if (header.kid !== undefined && (typeof header.kid !== 'string' || !KID_REGEX.test(header.kid))) {
     throw new Error('Malicious Key ID (kid) detected');
   }
 
@@ -201,7 +206,27 @@ export async function verifyToken<T = Record<string, any>>(
 
   // Validate time claims
   const nowSec = Math.floor(Date.now() / 1000);
-  const tolerance = options.clockTolerance ?? 60;
+  const tolerance = options.clockTolerance ?? 0;
+  if (!Number.isFinite(tolerance) || tolerance < 0) throw new Error('clockTolerance must be a non-negative finite number');
+
+  // Field encryption is opt-in and never applies to registered authorization claims.
+  if (Object.hasOwn(payload, '_enc')) {
+    if (!Array.isArray(payload._enc) || payload._enc.some((claim: unknown) => typeof claim !== 'string' || claim === '_enc' || REGISTERED_CLAIMS.has(claim))) {
+      throw new Error('Malformed or unsafe encrypted-claims list');
+    }
+    if (!options.claimEncryptionSecret) throw new Error('claimEncryptionSecret is required to verify encrypted claims');
+    payload = await decryptClaims(payload, options.claimEncryptionSecret);
+  }
+
+  for (const claim of ['exp', 'nbf', 'iat'] as const) {
+    if (Object.hasOwn(payload, claim) && (typeof payload[claim] !== 'number' || !Number.isFinite(payload[claim]))) {
+      throw new Error(`Invalid ${claim} claim`);
+    }
+  }
+  if (Object.hasOwn(payload, 'jti') && (typeof payload.jti !== 'string' || payload.jti.length === 0 || payload.jti.length > 256)) throw new Error('Invalid jti claim');
+  if (Object.hasOwn(payload, 'iss') && typeof payload.iss !== 'string') throw new Error('Invalid iss claim');
+  if (Object.hasOwn(payload, 'sub') && typeof payload.sub !== 'string') throw new Error('Invalid sub claim');
+  if (Object.hasOwn(payload, 'aud') && typeof payload.aud !== 'string' && !(Array.isArray(payload.aud) && payload.aud.every((v: unknown) => typeof v === 'string'))) throw new Error('Invalid aud claim');
 
   if (typeof payload.exp === 'number' && nowSec - tolerance >= payload.exp) {
     throw new Error('Token has expired');
@@ -230,11 +255,6 @@ export async function verifyToken<T = Record<string, any>>(
     }
   }
 
-  // Decrypt field-level encrypted claims if present
-  if (options.claimEncryptionSecret && Array.isArray(payload._enc)) {
-    payload = await decryptClaims(payload, options.claimEncryptionSecret);
-  }
-
   return payload as T;
 }
 
@@ -251,9 +271,11 @@ export async function issueTokenPair(
     audience?: string;
   } = {}
 ): Promise<TokenPair> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Token-pair payload must be an object');
   const accessTtl = options.accessTtl ?? 900; // 15 mins
   const refreshTtl = options.refreshTtl ?? 604800; // 7 days
 
+  for (const ttl of [accessTtl, refreshTtl]) if (!Number.isFinite(ttl) || ttl <= 0) throw new Error('Token TTLs must be positive finite numbers');
   const jti = generateSecureId();
 
   const accessToken = await signToken(
@@ -299,6 +321,7 @@ export async function rotateTokenPair(
     refreshTtl?: number;
     issuer?: string;
     audience?: string;
+    clockTolerance?: number;
   } = {}
 ): Promise<TokenPair> {
   const verified = await verifyToken<{ jti: string; token_type: string; exp: number }>(
@@ -308,6 +331,7 @@ export async function rotateTokenPair(
       issuer: options.issuer,
       audience: options.audience,
       revocationStore,
+      clockTolerance: options.clockTolerance ?? 0,
     }
   );
 
@@ -315,8 +339,14 @@ export async function rotateTokenPair(
     throw new Error('Invalid token type; expected refresh token');
   }
 
-  // Revoke the old refresh token JTI immediately to prevent replay attacks
-  await revocationStore.revoke(verified.jti, verified.exp);
+  if (!Number.isFinite(verified.exp) || typeof verified.jti !== 'string' || verified.jti.length === 0) {
+    throw new Error('Refresh token is missing valid exp or jti claims');
+  }
+  if (typeof revocationStore.consume !== 'function') {
+    throw new Error('Atomic token consumption is required to rotate refresh tokens');
+  }
+  const consumed = await revocationStore.consume(verified.jti, verified.exp + (options.clockTolerance ?? 0));
+  if (!consumed) throw new Error('Refresh token has already been consumed');
 
   // Issue new pair
   const { jti, token_type, exp, iat, ...userClaims } = verified as any;
