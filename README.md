@@ -36,7 +36,12 @@ Zero-dependency WebCrypto JWT suite for Cloudflare Workers, Edge, and Node.js wi
 ```typescript
 import { signToken, verifyToken } from 'edge-secure-token';
 
-const secret = 'super-secret-key-32-characters-minimum';
+// Node.js example. In Workers, read the equivalent Env secret binding.
+// Generate at least 32 random bytes and store them in the runtime's secret store.
+const secret = process.env.JWT_SECRET;
+if (!secret || new TextEncoder().encode(secret).length < 32) {
+  throw new Error('JWT_SECRET must be configured with at least 32 bytes');
+}
 
 // Sign token
 const token = await signToken({ userId: 'u_123', role: 'admin' }, secret, {
@@ -52,6 +57,8 @@ const payload = await verifyToken(token, secret, {
 });
 console.log(payload.userId); // 'u_123'
 ```
+
+Generate a value with a cryptographically secure random generator (for example, `openssl rand -base64 32`) and store it as `JWT_SECRET` in the runtime's secret store.
 
 ### 2. Field-Level Claims Encryption
 
